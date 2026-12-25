@@ -5,7 +5,8 @@ const correl8 = require("correl8"),
   nopt = require('nopt'),
   noptUsage = require("nopt-usage"),
   path = require('path'),
-  prompt = require('prompt');
+  prompt = require('prompt'),
+  readline = require('node:readline/promises');
 
 const knownOpts = {
   'adapter': [String],
@@ -13,16 +14,18 @@ const knownOpts = {
   'help': Boolean,
   'initialize': Boolean,
   'clear': Boolean,
+  'delete': Boolean,
   'from': Date,
   'to': Date
 },
 shortHands = {
+  'a': ['--adapter'],
+  's': ['--settings'],
   'h': ['--help'],
   'i': ['--initialize'],
   'c': ['--clear'],
-  'u': ['--url'],
+  'd': ['--delete'],
   'f': ['--from'],
-  's': ['--settings'],
   't': ['--to']
 },
 description = {
@@ -30,37 +33,44 @@ description = {
   'settings': ' Configure adapter and exit',
   'help': ' Display this usage text and exit',
   'init': ' Create the index and exit',
-  'clear': ' Clear all data in the index',
+  'clear': ' Clear all data in the index (asks for confirmation)',
+  'delete': ' Delete data in the index (requires --from, --to or both)',
   'from': ' Start date as YYYY-MM-DD',
   'to': ' End date as YYYY-MM-DD'
 },
 options = nopt(knownOpts, shortHands, process.argv, 2);
-if (!options['adapter']) {
-  console.error('Required parameter missing: adapter');
+if (options['help']) {
+  console.log('Usage: ');
+  console.log(noptUsage(knownOpts, shortHands, description));
+  process.exit()
 }
-var firstDate = options['from'] || null;
-var lastDate = options['to'] || null;
-var adapter = require(options['adapter']);
-var types = adapter.types;
-var c8array = [];
+else if (!options['adapter']) {
+  console.error('Required parameter missing: adapter');
+  console.log('Usage: ');
+  console.log(noptUsage(knownOpts, shortHands, description));
+  process.exit()
+}
+const deleteRange = options['delete'] ? parseDeleteRange() : null;
+let firstDate = options['from'] || null;
+let lastDate = options['to'] || null;
+const adapter = require(options['adapter']);
+const types = adapter.types;
+const c8array = [];
 
 for (let i=0; i<types.length; i++) {
   c8array[i] = new correl8(types[i].name, config.basename, config.elasticOpts);
 }
-var c8 = c8array[0]; // use the first type for config etc.
+const c8 = c8array[0]; // use the first type for config etc.
 
-var lock = '/tmp/correl8-adapter-lock-' + adapter.sensorName; // make configurable?
+// make configurable?
+const lock = '/tmp/correl8-adapter-lock-' + types[0].name;
 
 lockFile.lock(lock, {}, async (er) => {
   if (er) {
     console.error('Lockfile ' + lock + ' exists!');
     process.exit();
   }
-  if (options['help']) {
-    console.log('Usage: ');
-    console.log(noptUsage(knownOpts, shortHands, description));
-  }
-  else if (options['settings']) {
+  if (options['settings']) {
     const res = await c8.config();
     const conf = c8.trimResults(res);
     for (prop in adapter.promptProps.properties) {
@@ -72,7 +82,8 @@ lockFile.lock(lock, {}, async (er) => {
     prompt.message = '';
     prompt.get(adapter.promptProps, (err, result) => {
       if (err) {
-        console.trace(err);
+        throw new Error(err)
+        console.trace();
       }
       else {
         // console.log(c8.config);
@@ -81,9 +92,25 @@ lockFile.lock(lock, {}, async (er) => {
     });
   }
   else if (options['clear']) {
+    if (!await confirmClear()) {
+      console.log('Nothing was cleared.');
+      process.exit(1);
+    }
     for (let i=0; i<types.length; i++) {
       const res = await c8array[i].type(types[i].name).clear();
       console.log('Index for type ' + types[i].name + ' cleared.');
+    }
+  }
+  else if (options['delete']) {
+    for (let i=0; i<types.length; i++) {
+      const q = {range: {'@timestamp': deleteRange}};
+      try {
+        const res = await c8array[i].type(types[i].name).deleteByQuery(q);
+        console.log(`Deleted ${res.deleted} items from '${types[i].name}'.`);
+      }
+      catch (error) {
+        throw new Error(error);
+      }
     }
   }
   else if (options['initialize']) {
@@ -103,8 +130,8 @@ lockFile.lock(lock, {}, async (er) => {
       console.log(msg);
       // console.log('Usage: ');
       // console.log(noptUsage(knownOpts, shortHands, description));
-      c8.release();
-      process.exit();
+      // importing now would make Elasticsearch create the index with guessed field types
+      process.exit(1);
     }
     const res = await c8.config();
     var conf = c8.trimResults(res);
@@ -117,7 +144,6 @@ lockFile.lock(lock, {}, async (er) => {
       catch (error) {
         console.error(error);
       }
-      c8.release();
     }
     else {
       var msg = 'Configure first! Run\n node ' + process.argv[1] +
@@ -125,12 +151,84 @@ lockFile.lock(lock, {}, async (er) => {
       console.log(msg);
       // console.log('Usage: ');
       // console.log(noptUsage(knownOpts, shortHands, description));
-      c8.release();
     }
   }
+  // for (let i=0; i<types.length; i++) {
+  //   c8array[i].release();
+  // }
   lockFile.unlock(lock, (er) => {
     if (er) {
         console.error('Cannot release lockfile ' + lock + '!');
     }
   })
 });
+
+// Deleting can't be undone, so stop if any part of the command is unclear.
+// Returns the range to delete. Days are in UTC and the --to day is included.
+function parseDeleteRange() {
+  // nopt drops invalid dates and turns 2024-02-31 into March 2: read the dates as they were typed
+  const typed = nopt({...knownOpts, 'from': String, 'to': String}, shortHands, process.argv, 2);
+  const problems = [];
+  for (const name of Object.keys(typed)) {
+    if (name !== 'argv' && !(name in knownOpts)) {
+      problems.push('Unknown option: ' + name);
+    }
+  }
+  for (const value of typed.argv.remain) {
+    problems.push('Unexpected value: ' + value);
+  }
+  const day = {};
+  for (const name of ['from', 'to']) {
+    if (name in typed) {
+      day[name] = new Date(typed[name] + 'T00:00:00.000Z');
+      // an impossible date is either invalid or comes back as another day
+      if (isNaN(day[name]) || day[name].toISOString().slice(0, 10) !== typed[name]) {
+        problems.push(`Not a date (YYYY-MM-DD): --${name} ${typed[name]}`);
+      }
+    }
+  }
+  if (!('from' in typed) && !('to' in typed)) {
+    problems.push('--delete requires --from, --to or both. Use --clear to delete everything.');
+  }
+  if (problems.length) {
+    console.error(problems.join('\n') + '\nNothing was deleted.');
+    process.exit(1);
+  }
+  const range = {};
+  if (day.from) {
+    range.gte = day.from.toISOString();
+  }
+  if (day.to) {
+    day.to.setUTCDate(day.to.getUTCDate() + 1);
+    range.lt = day.to.toISOString();
+  }
+  return range;
+}
+
+// Clearing can't be undone: show what would be lost, and continue only if the answer is "yes".
+async function confirmClear() {
+  if (!process.stdin.isTTY) {
+    console.error('--clear asks for confirmation, so it must be run in a terminal.');
+    return false;
+  }
+  console.log('This deletes ALL data (--from, --to and --delete are ignored):');
+  for (let i=0; i<types.length; i++) {
+    const result = await c8array[i].search({size: 0, track_total_hits: true});
+    console.log(`  ${types[i].name}: ${result.hits.total.value} documents`);
+  }
+  const rl = readline.createInterface({input: process.stdin, output: process.stdout});
+  try {
+    const answer = await rl.question('Type "yes" to continue: ');
+    return answer.trim() === 'yes';
+  }
+  catch (error) {
+    if (error.code !== 'ABORT_ERR') {
+      throw error;
+    }
+    console.log(); // Ctrl-C or Ctrl-D: end the line of the question
+    return false;
+  }
+  finally {
+    rl.close();
+  }
+}
